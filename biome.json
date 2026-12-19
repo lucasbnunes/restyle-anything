@@ -37,5 +37,96 @@
 				"organizeImports": "on"
 			}
 		}
-	}
+	},
+	"overrides": [
+		{
+			"includes": ["packages/extension/**"],
+			"linter": {
+				"rules": {
+					"style": {
+						"noRestrictedImports": {
+							"level": "error",
+							"options": {
+								"patterns": [
+									{
+										"group": [
+											"@restyle-anything/mcp-server",
+											"@restyle-anything/mcp-server/**",
+											"**/mcp-server/**"
+										],
+										"message": "The Chrome extension must not import MCP server code. Share contracts through @restyle-anything/shared or the WebSocket protocol instead."
+									},
+									{
+										"group": [
+											"@restyle-anything/shared/**",
+											"**/shared/src/**"
+										],
+										"message": "Import @restyle-anything/shared through its public entry point, not internal source files."
+									}
+								]
+							}
+						}
+					}
+				}
+			}
+		},
+		{
+			"includes": ["packages/mcp-server/**"],
+			"linter": {
+				"rules": {
+					"style": {
+						"noRestrictedImports": {
+							"level": "error",
+							"options": {
+								"patterns": [
+									{
+										"group": [
+											"@restyle-anything/extension",
+											"@restyle-anything/extension/**",
+											"**/extension/**"
+										],
+										"message": "The MCP server must not import Chrome extension code. Share contracts through @restyle-anything/shared or the WebSocket protocol instead."
+									},
+									{
+										"group": [
+											"@restyle-anything/shared/**",
+											"**/shared/src/**"
+										],
+										"message": "Import @restyle-anything/shared through its public entry point, not internal source files."
+									}
+								]
+							}
+						}
+					}
+				}
+			}
+		},
+		{
+			"includes": ["packages/shared/**"],
+			"linter": {
+				"rules": {
+					"style": {
+						"noRestrictedImports": {
+							"level": "error",
+							"options": {
+								"patterns": [
+									{
+										"group": [
+											"@restyle-anything/extension",
+											"@restyle-anything/extension/**",
+											"**/extension/**",
+											"@restyle-anything/mcp-server",
+											"@restyle-anything/mcp-server/**",
+											"**/mcp-server/**"
+										],
+										"message": "@restyle-anything/shared is platform-neutral and bundled into both apps. It must not import the extension or MCP server."
+									}
+								]
+							}
+						}
+					}
+				}
+			}
+		}
+	]
 }
