@@ -37,6 +37,9 @@ jobs:
       - name: Type-check workspaces
         run: npm run typecheck
 
+      - name: Check package boundaries
+        run: npm run check:boundaries
+
       - name: Run tests
         run: npm test
 
