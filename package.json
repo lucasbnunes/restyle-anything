@@ -1,7 +1,7 @@
 {
 	"name": "restyle-anything-extension",
 	"type": "module",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"private": true,
 	"description": "Restyle Anything monorepo: Chrome MV3 extension and MCP server.",
 	"workspaces": [
