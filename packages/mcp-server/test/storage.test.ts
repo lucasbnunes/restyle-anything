@@ -672,4 +672,165 @@ describe("RuleStorage failure handling", () => {
 		expect(storage.listRules()).toEqual([]);
 		expect(await readIndex(dataDir)).toEqual(before);
 	});
+
+	it("retries transient EPERM errors on forward stylesheet rename", async () => {
+		const dataDir = await temporaryDataDir();
+		let failRemaining = 0;
+		let attempts = 0;
+		const stylesheetFile = `${encodeRuleId("rule-1")}.css`;
+		const fileSystem: RuleStorageFileSystem = {
+			...nodeFileSystem,
+			rename: async (from, to) => {
+				if (to.endsWith(stylesheetFile) && attempts < 3 && failRemaining > 0) {
+					attempts += 1;
+					failRemaining -= 1;
+					const error = new Error("injected EPERM") as NodeJS.ErrnoException;
+					error.code = "EPERM";
+					throw error;
+				}
+				if (
+					to.endsWith(stylesheetFile) &&
+					failRemaining === 0 &&
+					attempts > 0
+				) {
+					attempts += 1;
+				}
+				await nodeFileSystem.rename(from, to);
+			},
+		};
+		const storage = await openStorage(dataDir, { fileSystem });
+		const rule = createTestRule();
+		await commitRule(storage, rule);
+
+		failRemaining = 2;
+		const result = await storage.applyMutation((rules) => {
+			const current = rules.get(rule.id);
+			if (current === undefined) {
+				throw new Error("missing rule");
+			}
+			const next = new Map(rules);
+			next.set(
+				rule.id,
+				withCssRevision(current, "body { color: blue; }", { now: 2_000 }),
+			);
+			return next;
+		});
+
+		expect(result.ok).toBe(true);
+		expect(attempts).toBe(3);
+		expect(storage.getRule(rule.id)?.version).toBe(2);
+		expect(await storage.readStylesheet(rule.id)).toBe("body { color: blue; }");
+	});
+
+	it("retries transient EBUSY errors when rolling back a stylesheet", async () => {
+		const dataDir = await temporaryDataDir();
+		let failIndex = false;
+		let indexFailed = false;
+		let rollbackAttempts = 0;
+		const stylesheetFile = `${encodeRuleId("rule-1")}.css`;
+		const fileSystem: RuleStorageFileSystem = {
+			...nodeFileSystem,
+			rename: async (from, to) => {
+				if (failIndex && to.endsWith("rules.json")) {
+					indexFailed = true;
+					throw new Error("injected index rename failure");
+				}
+				if (indexFailed && to.endsWith(stylesheetFile)) {
+					rollbackAttempts += 1;
+					if (rollbackAttempts <= 2) {
+						const error = new Error("injected EBUSY") as NodeJS.ErrnoException;
+						error.code = "EBUSY";
+						throw error;
+					}
+				}
+				await nodeFileSystem.rename(from, to);
+			},
+		};
+		const storage = await openStorage(dataDir, { fileSystem });
+		const rule = createTestRule();
+		await commitRule(storage, rule);
+
+		const announcements: CommittedStylesheet[][] = [];
+		storage.subscribeStylesheetPlans((stylesheets) => {
+			announcements.push(stylesheets.map((stylesheet) => ({ ...stylesheet })));
+		});
+
+		failIndex = true;
+		const result = await storage.applyMutation((rules) => {
+			const current = rules.get(rule.id);
+			if (current === undefined) {
+				throw new Error("missing rule");
+			}
+			const next = new Map(rules);
+			next.set(
+				rule.id,
+				withCssRevision(current, "body { color: orange; }", { now: 2_000 }),
+			);
+			return next;
+		});
+
+		expect(result.ok).toBe(false);
+		expect(rollbackAttempts).toBe(3);
+		expect(await storage.readStylesheet(rule.id)).toBe(rule.css);
+		expect(announcements).toEqual([
+			[
+				{
+					ruleId: rule.id,
+					path: storage.stylesheetPath(rule.id),
+					css: "body { color: orange; }",
+				},
+			],
+			[
+				{
+					ruleId: rule.id,
+					path: storage.stylesheetPath(rule.id),
+					css: rule.css,
+				},
+			],
+		]);
+	});
+
+	it("stops retrying persistent EPERM rename errors within the budget", async () => {
+		const dataDir = await temporaryDataDir();
+		let failAlways = false;
+		let attempts = 0;
+		const stylesheetFile = `${encodeRuleId("rule-1")}.css`;
+		const fileSystem: RuleStorageFileSystem = {
+			...nodeFileSystem,
+			rename: async (from, to) => {
+				if (failAlways && to.endsWith(stylesheetFile)) {
+					attempts += 1;
+					const error = new Error("injected EPERM") as NodeJS.ErrnoException;
+					error.code = "EPERM";
+					throw error;
+				}
+				await nodeFileSystem.rename(from, to);
+			},
+		};
+		const storage = await openStorage(dataDir, { fileSystem });
+		const rule = createTestRule();
+		await commitRule(storage, rule);
+
+		failAlways = true;
+		const startedAt = Date.now();
+		const result = await storage.applyMutation((rules) => {
+			const current = rules.get(rule.id);
+			if (current === undefined) {
+				throw new Error("missing rule");
+			}
+			const next = new Map(rules);
+			next.set(
+				rule.id,
+				withCssRevision(current, "body { color: blue; }", { now: 2_000 }),
+			);
+			return next;
+		});
+		const elapsedMs = Date.now() - startedAt;
+
+		expect(result.ok).toBe(false);
+		expect(attempts).toBeGreaterThan(1);
+		expect(elapsedMs).toBeLessThan(2_000);
+		expect(storage.getRule(rule.id)?.version).toBe(1);
+		expect(await storage.readStylesheet(rule.id)).toBe(rule.css);
+	});
 });
