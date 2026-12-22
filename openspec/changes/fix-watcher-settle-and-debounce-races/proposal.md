@@ -1,0 +1,54 @@
+# Proposal
+
+## Why
+
+CI still fails intermittently on `packages/mcp-server/test/watcher.test.ts` even after `2026-12-14-fix-watcher-midwrite-read` (PR #7) and `2026-12-16-fix-watcher-internal-commit-race` (PR #14). Forensic review of the Dec 18 CI failure (run `50301239090` attempt 1, `collapses duplicate events into one callback` calling `onExternalEdit` twice instead of once) and the unresolved race warning from PR #14 shows that multiple structural defects remain in `StylesheetWatcher` and in the test timing margins:
+
+1. **Double-pipelined write-finish defeats debouncing**: `StylesheetWatcher.start()` configures chokidar's `awaitWriteFinish.stabilityThreshold` equal to `debounceMs` (40 ms in tests, 200 ms in production). Once event 1 leaves `awaitWriteFinish`, any follow-up event arriving even 1 ms later is buffered inside chokidar for another `>= stabilityThreshold`, arriving at `#schedule` *after* event 1's `debounceMs` timer has already fired. Combined with `watcher.test.ts` using a 40 ms debounce against ~65 ms CI scheduling stalls, duplicate writes split into two callbacks.
+2. **Premature consumption of `#expected` (PR #14 warning)**: `StylesheetWatcher.#settle` unconditionally deletes `#expected.get(path)` before reading disk or checking whether the read matched. During rapid successive internal commits (or when any earlier settle fires while a commit tail is stalled), the earlier settle deletes the in-flight commit's expectation, exposing the stalled commit's own settle to falsely report an internal write as external.
+3. **TOCTOU across `await readFile` and missing supersession/shutdown guards**: `#settle` snapshots `#expected` and `#lookupRule(ruleId)` *before* `await readFile(path, "utf8")`, so an internal write announced or committed while `readFile` is suspended can be misreported against stale pre-read state. `#settle` also does not check `#stopped` or whether a fresher filesystem event arrived while `readFile` was in flight.
+4. **Watcher noise and unhandled transient errors**: Chokidar watches `RuleStorage`'s ephemeral `.tmp` staging files in `stylesDir` and has no post-ready `error` listener to absorb transient OS stat errors (such as Windows `EPERM`/`EBUSY`).
+5. **Fragile real-time margins in `watcher.test.ts`**: Two tests (`collapses duplicate events into one callback` and `stops cleanly while a write-finish stability poll is pending`) rely on 40 ms debounces whose margins are smaller than observed CI scheduling pauses (~65 ms).
+6. **Ambiguous `expectedBefore` suppression and dropped transient read errors (post-apply audit finding)**: During stress testing, `reports a genuine external edit after a failed internal commit` hit a single 3 s timeout (run 3/5). A formal audit of the settle path surfaced two edge cases worth hardening (these turned out *not* to be the cause of that timeout; see item 7):
+   - Comparing `content` against a stale `expectedBefore` snapshot when `#expected` changed during `await readFile` cannot distinguish a pre-rollback read of a failed commit from a genuine post-rollback external edit with that same CSS; the settle must reschedule and re-read instead of suppressing with `expectedBefore`.
+   - Non-`ENOENT` `readFile` failures (such as transient Windows `EBUSY`/`EPERM` immediately after an atomic rename rollback) silently drop the event without retrying, and `#expected` entries for unknown rules (`rule === undefined`, e.g., a failed create rolled back to `null`) are not pruned.
+
+7. **Rollback silently fails on Windows when a reader holds the stylesheet open (root cause of the item 6 timeout)**: The timeout persisted with item 6 fixed, under `npm test` load. An instrumented repro under CPU load (~3% failure rate) showed the sequence every time:
+   - The failed commit renames `orange` over `styles/<id>.css`. That rename fires watcher events, so chokidar runs `stat` (file listener plus `awaitWriteFinish` polls every 10 ms) and the watcher may run `readFile` on the stylesheet.
+   - `rules.json` rename fails (injected). `RuleStorage.#restore` calls `#writeFileAtomic(stylesheet, red)`. Its `rename(tmp, stylesheet)` fails with **`EPERM`**: on Windows, `MoveFileEx` cannot replace a file while another handle to it is open, even briefly.
+   - `#restore` is best effort and swallows the error, so the stylesheet keeps the failed `orange` CSS while the committed rule is still `red`. This breaks the "retains the last completely committed on-disk state" guarantee.
+   - `#notifyRestoredStylesheets` reads the real disk state back (`orange`) and announces it, so the watcher's expectation becomes `orange`.
+   - The test then writes `orange`, which is byte-identical to the file on disk and matches the expectation. The watcher correctly suppresses it, so no callback arrives and the test waits until it times out.
+
+   The watcher acts correctly on the inputs it gets, so watcher-side changes (4.1/4.2) cannot fix this. A simulated retry of transient rename errors in the same loaded repro went from roughly 3/100 failures to 0/120. The same transient `EPERM`/`EACCES`/`EBUSY` can also hit forward commit renames and repair writes in production, because the watcher always reads and stats files right after storage writes them. Today that makes such mutations fail spuriously on Windows.
+
+## What Changes
+
+- **Retain internal-write expectations until committed or superseded**: `StylesheetWatcher.#settle` stops unconditionally deleting `#expected` before reading disk. An expectation stays active across earlier or repeated settles while the internal write is in flight, and is retired only once the committed in-memory rule reflects it (or a later plan/rollback notification replaces it). Path keys are canonicalized with `resolve()` across `markExpected`, `#schedule`, and `#settle`.
+- **Replace stale `expectedBefore` suppression with reschedule-on-change**: `#settle` records `expectedBefore = this.#expected.get(canonical)` before `await readFile` and reads `expectedAfter = this.#expected.get(canonical)` and fresh `#lookupRule(ruleId)` after `await readFile`. If `expectedAfter !== expectedBefore`, `#settle` reschedules via `#scheduleSettle(canonical, generation)` and returns instead of deciding against a stale expectation—cleanly eliminating both false positives on rollback and false negatives on immediate post-rollback writes matching the failed plan's CSS. Per-path event generations and a post-read `#stopped` check abort stale settles superseded by a fresher filesystem event or shutdown.
+- **Retry once on transient `readFile` errors and prune unknown-rule expectations**: A bounded single retry (`#readRetries`) reschedules `#settle` on non-`ENOENT` read errors (e.g., `EBUSY`/`EPERM` during Windows atomic replace) rather than silently dropping the event, and `#expected` is cleared for `expectedAfter === null` when `rule === undefined`.
+- **Retry transient file-replacement errors in `RuleStorage`**: All `rename` and `rm` calls that `RuleStorage` makes on committed targets go through one bounded retry helper: forward commit renames and removals, `#writeFileAtomic` (used by rollback `#restore`, `writeStylesheet` repairs, and startup reconcile), and rollback removals. The helper retries only `EPERM`, `EACCES`, and `EBUSY`, with short exponential backoff (10 ms doubling, capped at 100 ms per wait, about 1 s total budget), then rethrows. Other errors still fail immediately. A concurrent reader such as the stylesheet watcher therefore can no longer make a commit fail spuriously or leave a failed mutation's content on disk. The commit, rollback, and plan-announcement contract is unchanged.
+- **Align chokidar `awaitWriteFinish` below `debounceMs`**: Scale `stabilityThreshold` to `max(10, floor(debounceMs / 4))` and `pollInterval` to `max(10, floor(stabilityThreshold / 2))` so follow-up events arriving after write-finish exits still reach `#schedule` and collapse within the active debounce window, while reducing production settle latency closer to the specified 200 ms.
+- **Filter staging temp files and guard post-startup watch errors**: Ignore non-`.css` files (including `.tmp` staging siblings) in chokidar and attach a post-ready `error` handler so transient OS errors cannot crash the process.
+- **Deterministic regression tests and CI-safe margins in `watcher.test.ts`**: Add regression tests covering rapid successive internal commits with a stalled second tail, an earlier settle firing during a stalled internal commit, and burst events arriving after write-finish stability within the debounce window. Give the duplicate-collapse and stop-during-poll tests realistic debounce budgets (`200 ms` and `500 ms`) so routine CI scheduling jitter cannot break their preconditions.
+
+Out of scope: changing `RuleStorage`'s commit/rollback protocol or `subscribeStylesheetPlans` contract (the transient retry changes how often an individual file operation succeeds, not the protocol), replacing `chokidar`, or changing `StyleRuleSchema` / `RuleService` validation.
+
+## Capabilities
+
+### New Capabilities
+
+_None._
+
+### Modified Capabilities
+
+- `rule-persistence`: strengthen "Persistence failures do not publish partial updates" (transient sharing-violation errors during commit or rollback file replacement are retried, so rollback actually restores the last committed state), "External stylesheet edits become rule updates" (follow-up events within the debounce window collapse even across the write-finish boundary, and settles superseded by fresher events or shutdown do not report) and "Internal writes do not cause watcher loops" (in-flight expectations survive earlier/repeated settles until reflected in committed rule state, and internal writes announced or committed during a settle's file read are not misreported).
+
+## Impact
+
+- `packages/mcp-server/src/watcher.ts` — expectation retention/retirement, pre- and post-read snapshots, per-path event generations, post-read stop check, `awaitWriteFinish` threshold scaling, non-`.css` ignore filter, and post-ready error handler.
+- `packages/mcp-server/src/storage.ts`: bounded transient-error retry around `rename`/`rm` in the commit path, `#writeFileAtomic`, and `#restore`.
+- `packages/mcp-server/test/storage.test.ts`: deterministic tests that inject coded `EPERM`/`EBUSY` errors for forward commit renames, rollback restores, and persistent failures that exhaust the retry budget.
+- `packages/mcp-server/test/watcher.test.ts`: deterministic regression tests for rapid successive commits, overlapping settles, and post-stability debounce collapsing; CI-resilient debounce budgets for the collapse and stop-during-poll tests; a check that the failed-commit test restored the stylesheet before its external write.
+- `openspec/specs/rule-persistence/spec.md` — synced requirements and scenarios when archived.
+- No API, RPC, storage format, or dependency changes.
