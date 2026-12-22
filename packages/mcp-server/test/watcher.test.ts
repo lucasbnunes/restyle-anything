@@ -18,10 +18,37 @@ import {
 	waitFor,
 } from "./helpers.js";
 
+const readFileHook = vi.hoisted(() => ({
+	current: undefined as
+		| ((
+				realReadFile: typeof import("node:fs/promises").readFile,
+				path: Parameters<typeof import("node:fs/promises").readFile>[0],
+				encoding: Parameters<typeof import("node:fs/promises").readFile>[1],
+		  ) => Promise<string>)
+		| undefined,
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs/promises")>();
+	return {
+		...actual,
+		readFile: (
+			path: Parameters<typeof actual.readFile>[0],
+			encoding?: Parameters<typeof actual.readFile>[1],
+		) => {
+			if (readFileHook.current !== undefined && encoding !== undefined) {
+				return readFileHook.current(actual.readFile, path, encoding);
+			}
+			return actual.readFile(path, encoding as never);
+		},
+	};
+});
+
 const temporaryDirectories: string[] = [];
 const runningWatchers: StylesheetWatcher[] = [];
 
 afterEach(async () => {
+	readFileHook.current = undefined;
 	await Promise.all(runningWatchers.splice(0).map((watcher) => watcher.stop()));
 	await Promise.all(temporaryDirectories.splice(0).map(removeTempDir));
 });
@@ -37,10 +64,11 @@ async function startWatcher(options: {
 	lookupRule: (ruleId: string) => StyleRule | undefined;
 	onExternalEdit: (edit: { ruleId: string; css: string }) => void;
 	onExternalDelete?: (ruleId: string) => void;
+	debounceMs?: number;
 }): Promise<StylesheetWatcher> {
 	const watcher = new StylesheetWatcher({
 		...options,
-		debounceMs: 40,
+		debounceMs: options.debounceMs ?? 40,
 	});
 	await watcher.start();
 	runningWatchers.push(watcher);
@@ -101,18 +129,48 @@ describe("StylesheetWatcher", () => {
 			stylesDir,
 			lookupRule: () => rule,
 			onExternalEdit,
+			debounceMs: 200,
 		});
 
 		await writeFile(stylesheet, "body { color: teal; }", "utf8");
 		await delay(5);
 		await writeFile(stylesheet, "body { color: teal; }", "utf8");
 		await waitFor(() => onExternalEdit.mock.calls.length > 0);
-		await delay(200);
+		await delay(300);
 
 		expect(onExternalEdit).toHaveBeenCalledTimes(1);
 		expect(onExternalEdit).toHaveBeenCalledWith({
 			ruleId: rule.id,
 			css: "body { color: teal; }",
+		});
+	});
+
+	it("collapses a follow-up edit arriving after write-finish stability within the debounce window", async () => {
+		const stylesDir = await temporaryDirectory("restyle-watch-");
+		const rule = createTestRule();
+		const stylesheet = join(stylesDir, `${encodeRuleId(rule.id)}.css`);
+		await writeFile(stylesheet, rule.css, "utf8");
+
+		const onExternalEdit = vi.fn();
+		await startWatcher({
+			stylesDir,
+			lookupRule: () => rule,
+			onExternalEdit,
+			debounceMs: 200,
+		});
+
+		await writeFile(stylesheet, "body { color: amber; }", "utf8");
+		// Lands past awaitWriteFinish stability (50 ms) while still inside the
+		// 200 ms debounce window.
+		await delay(75);
+		await writeFile(stylesheet, "body { color: crimson; }", "utf8");
+		await waitFor(() => onExternalEdit.mock.calls.length > 0);
+		await delay(300);
+
+		expect(onExternalEdit).toHaveBeenCalledTimes(1);
+		expect(onExternalEdit).toHaveBeenCalledWith({
+			ruleId: rule.id,
+			css: "body { color: crimson; }",
 		});
 	});
 
@@ -262,6 +320,129 @@ describe("StylesheetWatcher", () => {
 		);
 	});
 
+	it("suppresses rapid successive internal commits when the second commit tail stalls", async () => {
+		const dataDir = await temporaryDirectory("restyle-watch-");
+		const rule = createTestRule();
+		let stallSecondCommitTail = false;
+		const fileSystem: RuleStorageFileSystem = {
+			...nodeFileSystem,
+			rename: async (from, to) => {
+				if (stallSecondCommitTail && to.startsWith(join(dataDir, "history"))) {
+					await delay(400);
+				}
+				await nodeFileSystem.rename(from, to);
+			},
+		};
+		const storage = await RuleStorage.open({ dataDir, fileSystem });
+		await storage.applyMutation((rules) => {
+			const next = new Map(rules);
+			next.set(rule.id, rule);
+			return next;
+		});
+
+		const onExternalEdit = vi.fn();
+		const watcher = await startWatcher({
+			stylesDir: storage.stylesDir,
+			lookupRule: (ruleId) => storage.getRule(ruleId),
+			onExternalEdit,
+		});
+		storage.subscribeStylesheetPlans((stylesheets) => {
+			for (const stylesheet of stylesheets) {
+				watcher.markExpected(stylesheet.path, stylesheet.css);
+			}
+		});
+
+		const first = await storage.applyMutation((rules) => {
+			const current = rules.get(rule.id);
+			if (current === undefined) {
+				throw new Error("missing rule");
+			}
+			const next = new Map(rules);
+			next.set(
+				rule.id,
+				withCssRevision(current, "body { color: orange; }", { now: 2_000 }),
+			);
+			return next;
+		});
+		expect(first.ok).toBe(true);
+
+		stallSecondCommitTail = true;
+		const second = await storage.applyMutation((rules) => {
+			const current = rules.get(rule.id);
+			if (current === undefined) {
+				throw new Error("missing rule");
+			}
+			const next = new Map(rules);
+			next.set(
+				rule.id,
+				withCssRevision(current, "body { color: purple; }", { now: 3_000 }),
+			);
+			return next;
+		});
+		stallSecondCommitTail = false;
+
+		expect(second.ok).toBe(true);
+		await delay(200);
+		expect(onExternalEdit).not.toHaveBeenCalled();
+		expect(storage.getRule(rule.id)?.css).toBe("body { color: purple; }");
+		expect(storage.getRule(rule.id)?.version).toBe(3);
+	});
+
+	it("does not clear an in-flight commit expectation when an earlier identical-content write settles", async () => {
+		const dataDir = await temporaryDirectory("restyle-watch-");
+		const rule = createTestRule();
+		let stallCommitTail = false;
+		const fileSystem: RuleStorageFileSystem = {
+			...nodeFileSystem,
+			rename: async (from, to) => {
+				if (stallCommitTail && to.startsWith(join(dataDir, "history"))) {
+					await delay(400);
+				}
+				await nodeFileSystem.rename(from, to);
+			},
+		};
+		const storage = await RuleStorage.open({ dataDir, fileSystem });
+		await storage.applyMutation((rules) => {
+			const next = new Map(rules);
+			next.set(rule.id, rule);
+			return next;
+		});
+
+		const onExternalEdit = vi.fn();
+		const watcher = await startWatcher({
+			stylesDir: storage.stylesDir,
+			lookupRule: (ruleId) => storage.getRule(ruleId),
+			onExternalEdit,
+		});
+		storage.subscribeStylesheetPlans((stylesheets) => {
+			for (const stylesheet of stylesheets) {
+				watcher.markExpected(stylesheet.path, stylesheet.css);
+			}
+		});
+
+		await writeFile(storage.stylesheetPath(rule.id), rule.css, "utf8");
+		stallCommitTail = true;
+		const updated = await storage.applyMutation((rules) => {
+			const current = rules.get(rule.id);
+			if (current === undefined) {
+				throw new Error("missing rule");
+			}
+			const next = new Map(rules);
+			next.set(
+				rule.id,
+				withCssRevision(current, "body { color: teal; }", { now: 2_000 }),
+			);
+			return next;
+		});
+		stallCommitTail = false;
+
+		expect(updated.ok).toBe(true);
+		await delay(200);
+		expect(onExternalEdit).not.toHaveBeenCalled();
+		expect(storage.getRule(rule.id)?.css).toBe("body { color: teal; }");
+		expect(storage.getRule(rule.id)?.version).toBe(2);
+	});
+
 	it("reports a genuine external edit after a failed internal commit", async () => {
 		const dataDir = await temporaryDirectory("restyle-watch-");
 		const rule = createTestRule();
@@ -307,10 +488,68 @@ describe("StylesheetWatcher", () => {
 		});
 		failIndex = false;
 		expect(failed.ok).toBe(false);
+		expect(await storage.readStylesheet(rule.id)).toBe(rule.css);
 
 		// A stale expected mark for the failed write would swallow this edit.
 		await writeFile(storage.stylesheetPath(rule.id), failedCss, "utf8");
 		await waitFor(() => onExternalEdit.mock.calls.length > 0);
+		expect(onExternalEdit).toHaveBeenCalledTimes(1);
+		expect(onExternalEdit).toHaveBeenCalledWith({
+			ruleId: rule.id,
+			css: failedCss,
+		});
+	});
+
+	it("reschedules when a failed plan rolls back during an in-flight read", async () => {
+		const stylesDir = await temporaryDirectory("restyle-watch-");
+		const rule = createTestRule();
+		const stylesheet = join(stylesDir, `${encodeRuleId(rule.id)}.css`);
+		await writeFile(stylesheet, rule.css, "utf8");
+
+		const onExternalEdit = vi.fn();
+		const watcher = await startWatcher({
+			stylesDir,
+			lookupRule: () => rule,
+			onExternalEdit,
+		});
+
+		const failedCss = "body { color: orange; }";
+
+		// Case A: Pre-rollback read observes the failed commit's temporary
+		// content while rollback updates the expectation and restores disk.
+		// The rescheduled settle must re-read the restored CSS and stay silent.
+		let caseAReads = 0;
+		watcher.markExpected(stylesheet, failedCss);
+		readFileHook.current = async (realReadFile, path, encoding) => {
+			caseAReads += 1;
+			if (caseAReads === 1) {
+				watcher.markExpected(stylesheet, rule.css);
+				await writeFile(stylesheet, rule.css, "utf8");
+				return failedCss;
+			}
+			return String(await realReadFile(path, encoding));
+		};
+		await writeFile(stylesheet, failedCss, "utf8");
+		await waitFor(() => caseAReads >= 2);
+		await delay(150);
+		expect(onExternalEdit).not.toHaveBeenCalled();
+
+		// Case B: Rollback changes the expectation during an in-flight read of
+		// a post-rollback external edit with the same CSS as the failed plan.
+		// The rescheduled settle must report the edit instead of swallowing it.
+		let caseBReads = 0;
+		watcher.markExpected(stylesheet, failedCss);
+		readFileHook.current = async (realReadFile, path, encoding) => {
+			caseBReads += 1;
+			if (caseBReads === 1) {
+				watcher.markExpected(stylesheet, rule.css);
+				return failedCss;
+			}
+			return String(await realReadFile(path, encoding));
+		};
+		await writeFile(stylesheet, failedCss, "utf8");
+		await waitFor(() => onExternalEdit.mock.calls.length > 0);
+		expect(caseBReads).toBeGreaterThanOrEqual(2);
 		expect(onExternalEdit).toHaveBeenCalledTimes(1);
 		expect(onExternalEdit).toHaveBeenCalledWith({
 			ruleId: rule.id,
@@ -478,6 +717,7 @@ describe("StylesheetWatcher", () => {
 			stylesDir,
 			lookupRule: () => rule,
 			onExternalEdit,
+			debounceMs: 500,
 		});
 
 		const handle = await open(stylesheet, "w");
