@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { basename } from "node:path";
+import { basename, resolve } from "node:path";
 import type { StyleRule } from "@restyle-anything/shared";
 import { normalizeCssNewlines } from "@restyle-anything/shared";
 import type { FSWatcher } from "chokidar";
@@ -53,6 +53,7 @@ export interface StylesheetWatcherOptions {
  */
 export class StylesheetWatcher {
 	readonly #stylesDir: string;
+	readonly #resolvedStylesDir: string;
 	readonly #lookupRule: (ruleId: string) => StyleRule | undefined;
 	readonly #onExternalEdit: (
 		edit: ExternalStylesheetEdit,
@@ -65,12 +66,16 @@ export class StylesheetWatcher {
 	readonly #expected = new Map<string, string | null>();
 	/** Paths whose current settle chain already used its one empty-read retry. */
 	readonly #emptyRetries = new Set<string>();
+	/** Paths whose current settle chain already used its one transient-read retry. */
+	readonly #readRetries = new Set<string>();
+	readonly #generations = new Map<string, number>();
 	readonly #pending = new Map<string, Promise<void>>();
 	#watcher: FSWatcher | undefined;
 	#stopped = false;
 
 	constructor(options: StylesheetWatcherOptions) {
 		this.#stylesDir = options.stylesDir;
+		this.#resolvedStylesDir = resolve(options.stylesDir);
 		this.#lookupRule = options.lookupRule;
 		this.#onExternalEdit = options.onExternalEdit;
 		this.#onExternalDelete = options.onExternalDelete;
@@ -85,21 +90,35 @@ export class StylesheetWatcher {
 			return;
 		}
 		this.#stopped = false;
+		const stabilityThreshold = Math.max(10, Math.floor(this.#debounceMs / 4));
+		const pollInterval = Math.max(10, Math.floor(stabilityThreshold / 2));
 		const watcher = watch(this.#stylesDir, {
 			ignoreInitial: true,
 			depth: 0,
+			ignored: (filePath) =>
+				resolve(filePath) !== this.#resolvedStylesDir &&
+				!filePath.endsWith(".css"),
 			awaitWriteFinish: {
-				stabilityThreshold: this.#debounceMs,
-				pollInterval: Math.max(10, this.#debounceMs / 2),
+				stabilityThreshold,
+				pollInterval,
 			},
 		});
 		this.#watcher = watcher;
 		watcher.on("add", (path) => this.#schedule(path));
 		watcher.on("change", (path) => this.#schedule(path));
 		watcher.on("unlink", (path) => this.#schedule(path));
-		await new Promise<void>((resolve, reject) => {
-			watcher.once("ready", resolve);
-			watcher.once("error", reject);
+		await new Promise<void>((onReady, onError) => {
+			const handleReady = (): void => {
+				watcher.off("error", handleError);
+				watcher.on("error", () => undefined);
+				onReady();
+			};
+			const handleError = (error: unknown): void => {
+				watcher.off("ready", handleReady);
+				onError(error);
+			};
+			watcher.once("ready", handleReady);
+			watcher.once("error", handleError);
 		});
 	}
 
@@ -121,16 +140,22 @@ export class StylesheetWatcher {
 		this.#pending.clear();
 		this.#expected.clear();
 		this.#emptyRetries.clear();
+		this.#readRetries.clear();
+		this.#generations.clear();
 	}
 
 	/**
 	 * Record content that storage is about to commit itself.
 	 *
-	 * A matching filesystem event is consumed without comparison, callback, or
-	 * revision. `null` marks an expected deletion.
+	 * A matching filesystem event is suppressed until committed rule state
+	 * reflects it or a rollback supersedes it. `null` marks an expected
+	 * deletion.
 	 */
 	markExpected(path: string, css: string | null): void {
-		this.#expected.set(path, css === null ? null : normalizeCssNewlines(css));
+		this.#expected.set(
+			resolve(path),
+			css === null ? null : normalizeCssNewlines(css),
+		);
 	}
 
 	/**
@@ -140,63 +165,108 @@ export class StylesheetWatcher {
 		if (this.#stopped) {
 			return;
 		}
+		const canonical = resolve(path);
 		// A fresh filesystem event starts a new settle chain, so it earns a
-		// fresh empty-read retry. The internal retry below bypasses this.
-		this.#emptyRetries.delete(path);
-		this.#scheduleSettle(path);
+		// fresh empty-read retry and supersedes any in-flight settle read.
+		const generation = (this.#generations.get(canonical) ?? 0) + 1;
+		this.#generations.set(canonical, generation);
+		this.#emptyRetries.delete(canonical);
+		this.#readRetries.delete(canonical);
+		this.#scheduleSettle(canonical, generation);
 	}
 
 	/**
 	 * Restart the debounce timer without resetting empty-read retry state.
 	 */
-	#scheduleSettle(path: string): void {
+	#scheduleSettle(path: string, generation: number): void {
 		if (this.#stopped) {
 			return;
 		}
-		const existing = this.#timers.get(path);
+		const canonical = resolve(path);
+		const existing = this.#timers.get(canonical);
 		if (existing !== undefined) {
 			clearTimeout(existing);
 		}
 		const timer = setTimeout(() => {
-			this.#timers.delete(path);
-			this.#enqueue(path, () => this.#settle(path));
+			this.#timers.delete(canonical);
+			this.#enqueue(canonical, () => this.#settle(canonical, generation));
 		}, this.#debounceMs);
-		this.#timers.set(path, timer);
+		this.#timers.set(canonical, timer);
 	}
 
 	/**
 	 * Handle one settled event after its debounce window.
 	 */
-	async #settle(path: string): Promise<void> {
-		if (this.#stopped) {
+	async #settle(path: string, generation: number): Promise<void> {
+		const canonical = resolve(path);
+		if (this.#stopped || this.#generations.get(canonical) !== generation) {
 			return;
 		}
-		const encoded = basename(path).replace(/\.css$/, "");
+		const encoded = basename(canonical).replace(/\.css$/, "");
 		const ruleId = decodeRuleId(encoded);
 		if (ruleId === undefined) {
 			return;
 		}
 
-		const expected = this.#expected.get(path);
-		this.#expected.delete(path);
-
-		const rule = this.#lookupRule(ruleId);
-		if (rule === undefined) {
-			return;
-		}
+		// Snapshot expectation before reading so if it changes during the read
+		// (e.g. a failed commit rolls back), we reschedule and re-read rather
+		// than comparing against stale pre-read expectation state.
+		const expectedBefore = this.#expected.get(canonical);
 
 		let content: string | undefined;
 		try {
-			content = normalizeCssNewlines(await readFile(path, "utf8"));
+			content = normalizeCssNewlines(await readFile(canonical, "utf8"));
 		} catch (error) {
+			if (this.#stopped || this.#generations.get(canonical) !== generation) {
+				return;
+			}
 			if (!isNotFound(error)) {
+				// Retry once on transient read errors (e.g. Windows EBUSY/EPERM
+				// right after an atomic rename rollback); drop on a second error.
+				if (this.#readRetries.has(canonical)) {
+					this.#readRetries.delete(canonical);
+					return;
+				}
+				this.#readRetries.add(canonical);
+				this.#scheduleSettle(canonical, generation);
 				return;
 			}
 		}
 
+		if (this.#stopped || this.#generations.get(canonical) !== generation) {
+			return;
+		}
+		this.#readRetries.delete(canonical);
+
+		const expectedAfter = this.#expected.get(canonical);
+		if (expectedAfter !== expectedBefore) {
+			this.#scheduleSettle(canonical, generation);
+			return;
+		}
+
+		const rule = this.#lookupRule(ruleId);
+		if (rule === undefined) {
+			if (expectedAfter === null) {
+				this.#expected.delete(canonical);
+			}
+			return;
+		}
+
+		// Retire the expectation only once committed in-memory rule state
+		// already reflects it (or rollback has restored it to match the rule).
+		if (expectedAfter !== undefined) {
+			const committedMatches =
+				expectedAfter === null
+					? rule.deletedAt !== undefined
+					: rule.deletedAt === undefined && rule.css === expectedAfter;
+			if (committedMatches) {
+				this.#expected.delete(canonical);
+			}
+		}
+
 		if (content === undefined) {
-			this.#emptyRetries.delete(path);
-			if (expected === null) {
+			this.#emptyRetries.delete(canonical);
+			if (expectedAfter === null) {
 				return;
 			}
 			if (rule.deletedAt !== undefined) {
@@ -209,9 +279,9 @@ export class StylesheetWatcher {
 		}
 
 		if (content !== "") {
-			this.#emptyRetries.delete(path);
+			this.#emptyRetries.delete(canonical);
 		}
-		if (expected !== undefined && expected === content) {
+		if (expectedAfter !== undefined && expectedAfter === content) {
 			return;
 		}
 		if (rule.deletedAt !== undefined) {
@@ -226,12 +296,12 @@ export class StylesheetWatcher {
 			// size stability alone cannot prove the writer finished. Reschedule
 			// once; a second empty read drops the event without reporting, so
 			// empty content never becomes a rule update.
-			if (this.#emptyRetries.has(path)) {
-				this.#emptyRetries.delete(path);
+			if (this.#emptyRetries.has(canonical)) {
+				this.#emptyRetries.delete(canonical);
 				return;
 			}
-			this.#emptyRetries.add(path);
-			this.#scheduleSettle(path);
+			this.#emptyRetries.add(canonical);
+			this.#scheduleSettle(canonical, generation);
 			return;
 		}
 
