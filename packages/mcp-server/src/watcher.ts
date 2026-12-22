@@ -273,6 +273,7 @@ export class StylesheetWatcher {
 				return;
 			}
 			if (this.#onExternalDelete !== undefined) {
+				this.#expected.delete(canonical);
 				await this.#onExternalDelete(ruleId);
 			}
 			return;
@@ -305,6 +306,7 @@ export class StylesheetWatcher {
 			return;
 		}
 
+		this.#expected.delete(canonical);
 		await this.#onExternalEdit({ ruleId, css: content });
 	}
 

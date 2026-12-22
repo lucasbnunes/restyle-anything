@@ -557,6 +557,44 @@ describe("StylesheetWatcher", () => {
 		});
 	});
 
+	it("reports an edit back to a stale expected content after a genuine edit", async () => {
+		const stylesDir = await temporaryDirectory("restyle-watch-");
+		const rule = { ...createTestRule() };
+		const stylesheet = join(stylesDir, `${encodeRuleId(rule.id)}.css`);
+		await writeFile(stylesheet, rule.css, "utf8");
+
+		const committedCss = "body { color: green; }";
+		const editedCss = "body { color: purple; }";
+		const onExternalEdit = vi.fn((edit: { ruleId: string; css: string }) => {
+			rule.css = edit.css;
+		});
+		const watcher = await startWatcher({
+			stylesDir,
+			lookupRule: () => rule,
+			onExternalEdit,
+		});
+
+		watcher.markExpected(stylesheet, committedCss);
+		await writeFile(stylesheet, committedCss, "utf8");
+		await delay(300);
+		expect(onExternalEdit).not.toHaveBeenCalled();
+		rule.css = committedCss;
+
+		await writeFile(stylesheet, editedCss, "utf8");
+		await waitFor(() => onExternalEdit.mock.calls.length === 1);
+		expect(onExternalEdit).toHaveBeenLastCalledWith({
+			ruleId: rule.id,
+			css: editedCss,
+		});
+
+		await writeFile(stylesheet, committedCss, "utf8");
+		await waitFor(() => onExternalEdit.mock.calls.length === 2);
+		expect(onExternalEdit).toHaveBeenLastCalledWith({
+			ruleId: rule.id,
+			css: committedCss,
+		});
+	});
+
 	it("does not report a repair write that matches the committed content", async () => {
 		const dataDir = await temporaryDirectory("restyle-watch-");
 		const storage = await RuleStorage.open({ dataDir });
