@@ -1,6 +1,6 @@
 {
 	"name": "@restyle-anything/mcp-server",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"private": true,
 	"type": "module",
 	"description": "Model Context Protocol server for Restyle Anything.",

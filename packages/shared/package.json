@@ -1,6 +1,6 @@
 {
 	"name": "@restyle-anything/shared",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"private": true,
 	"type": "module",
 	"description": "Shared rule types, matching, and cascade ordering for Restyle Anything.",

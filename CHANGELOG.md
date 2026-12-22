@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.1](https://github.com/lucasbnunes/restyle-anything/compare/v1.0.0...v1.0.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **mcp-server:** harden watcher settle/debounce and retry transient storage errors ([#18](https://github.com/lucasbnunes/restyle-anything/issues/18)) ([9679664](https://github.com/lucasbnunes/restyle-anything/commit/967966467c4a370ee4238c39e2aa0c80c0353a61))
+
 ## [1.0.0](https://github.com/lucasbnunes/restyle-anything/compare/v0.2.2...v1.0.0) (2026-12-18)
 
 
