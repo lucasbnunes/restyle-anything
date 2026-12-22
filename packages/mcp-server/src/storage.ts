@@ -149,6 +149,11 @@ interface StagedChange {
 	tempPath: string;
 }
 
+const TRANSIENT_FS_ERROR_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const TRANSIENT_RETRY_INITIAL_DELAY_MS = 10;
+const TRANSIENT_RETRY_MAX_DELAY_MS = 100;
+const TRANSIENT_RETRY_BUDGET_MS = 1_000;
+
 function isNotFound(error: unknown): boolean {
 	return (
 		typeof error === "object" &&
@@ -156,6 +161,20 @@ function isNotFound(error: unknown): boolean {
 		"code" in error &&
 		(error as { code?: unknown }).code === "ENOENT"
 	);
+}
+
+function isTransientFileSystemError(error: unknown): boolean {
+	return (
+		typeof error === "object" &&
+		error !== null &&
+		"code" in error &&
+		typeof (error as { code?: unknown }).code === "string" &&
+		TRANSIENT_FS_ERROR_CODES.has((error as { code: string }).code)
+	);
+}
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function toError(error: unknown): Error {
@@ -874,9 +893,13 @@ export class RuleStorage {
 					(entry) => entry.change.target === change.target,
 				);
 				if (change.content === null) {
-					await this.#fileSystem.rm(change.target, { force: true });
+					await this.#withTransientRetry(() =>
+						this.#fileSystem.rm(change.target, { force: true }),
+					);
 				} else if (stagedChange !== undefined) {
-					await this.#fileSystem.rename(stagedChange.tempPath, change.target);
+					await this.#withTransientRetry(() =>
+						this.#fileSystem.rename(stagedChange.tempPath, change.target),
+					);
 				}
 				committed.push(change);
 			}
@@ -935,7 +958,9 @@ export class RuleStorage {
 			const previous = backups.get(change.target) ?? null;
 			try {
 				if (previous === null) {
-					await this.#fileSystem.rm(change.target, { force: true });
+					await this.#withTransientRetry(() =>
+						this.#fileSystem.rm(change.target, { force: true }),
+					);
 				} else {
 					await this.#writeFileAtomic(change.target, previous);
 				}
@@ -1055,6 +1080,32 @@ export class RuleStorage {
 	}
 
 	/**
+	 * Retry transient sharing-violation errors (`EPERM`, `EACCES`, `EBUSY`)
+	 * with short exponential backoff inside a bounded total budget.
+	 */
+	async #withTransientRetry<T>(operation: () => Promise<T>): Promise<T> {
+		const deadline = Date.now() + TRANSIENT_RETRY_BUDGET_MS;
+		let delayMs = TRANSIENT_RETRY_INITIAL_DELAY_MS;
+		for (;;) {
+			try {
+				return await operation();
+			} catch (error) {
+				const remaining = deadline - Date.now();
+				if (!isTransientFileSystemError(error) || remaining <= 0) {
+					throw error;
+				}
+				const waitMs = Math.min(
+					delayMs,
+					TRANSIENT_RETRY_MAX_DELAY_MS,
+					remaining,
+				);
+				await sleep(waitMs);
+				delayMs = Math.min(delayMs * 2, TRANSIENT_RETRY_MAX_DELAY_MS);
+			}
+		}
+	}
+
+	/**
 	 * Write a file atomically through a temporary sibling and rename.
 	 */
 	async #writeFileAtomic(path: string, content: string): Promise<void> {
@@ -1062,7 +1113,9 @@ export class RuleStorage {
 		const tempPath = `${path}.${randomUUID()}.tmp`;
 		try {
 			await this.#fileSystem.writeFile(tempPath, content);
-			await this.#fileSystem.rename(tempPath, path);
+			await this.#withTransientRetry(() =>
+				this.#fileSystem.rename(tempPath, path),
+			);
 		} catch (error) {
 			try {
 				await this.#fileSystem.rm(tempPath, { force: true });
