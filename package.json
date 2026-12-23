@@ -12,11 +12,13 @@
 		"build": "npm run build --workspaces --if-present",
 		"preview": "npm run preview --workspace @restyle-anything/extension",
 		"check": "npm run check --workspaces --if-present",
+		"check:boundaries": "depcruise packages --config .dependency-cruiser.cjs",
 		"typecheck": "npm run typecheck --workspaces --if-present",
 		"test": "npm run test --workspaces --if-present"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.6.4",
+		"dependency-cruiser": "^18.9.1",
 		"typescript": "~5.9.3",
 		"vitest": "^5.1.0"
 	}
