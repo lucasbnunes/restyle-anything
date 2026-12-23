@@ -53,20 +53,17 @@ module.exports = {
 			from: { pathNot: "^packages/shared/" },
 			to: {
 				path: "^packages/shared/",
-				pathNot: "^packages/shared/(src/index|dist/index\\.d)\\.ts$",
+				pathNot: "^packages/shared/src/index\\.ts$",
 			},
 		},
 	],
 	options: {
 		doNotFollow: {
-			path: "node_modules",
+			path: ["node_modules", "(^|/)(dist|release|temp)(/|$)"],
 		},
 		// Include type-only imports so forbidden boundaries are enforced for
 		// `import type` as well as runtime imports.
 		tsPreCompilationDeps: true,
-		exclude: {
-			path: "(^|/)(dist|release|temp)(/|$)",
-		},
 		// Resolve the workspace package through its package.json `exports`
 		// map so imports of @restyle-anything/shared are seen as edges into
 		// packages/shared, not as unresolved npm dependencies.

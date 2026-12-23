@@ -59,7 +59,9 @@
 									{
 										"group": [
 											"@restyle-anything/shared/**",
-											"**/shared/src/**"
+											"**/shared/src/**",
+											"**/shared/dist/**",
+											"**/shared/test/**"
 										],
 										"message": "Import @restyle-anything/shared through its public entry point, not internal source files."
 									}
@@ -90,7 +92,9 @@
 									{
 										"group": [
 											"@restyle-anything/shared/**",
-											"**/shared/src/**"
+											"**/shared/src/**",
+											"**/shared/dist/**",
+											"**/shared/test/**"
 										],
 										"message": "Import @restyle-anything/shared through its public entry point, not internal source files."
 									}
