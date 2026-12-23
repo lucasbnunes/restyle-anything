@@ -164,14 +164,15 @@ Inside the data directory you will find:
 ## Development
 
 ```bash
-npm run dev        # Vite dev server with extension HMR (popup, side panel, UI)
-npm run build      # Build all workspaces (extension output: packages/extension/dist)
-npm test           # Vitest across shared, extension, and mcp-server projects
-npm run typecheck  # TypeScript project references, strict mode
-npm run check      # Biome lint and format (writes fixes)
+npm run dev               # Vite dev server with extension HMR (popup, side panel, UI)
+npm run build             # Build all workspaces (extension output: packages/extension/dist)
+npm test                  # Vitest across shared, extension, and mcp-server projects
+npm run typecheck         # TypeScript project references, strict mode
+npm run check             # Biome lint and format (writes fixes)
+npm run check:boundaries  # Validate monorepo package boundaries (dependency-cruiser)
 ```
 
-CI runs `biome ci`, `typecheck`, `test`, and `build` on every push and pull request ([workflow](./.github/workflows/ci.yml)).
+CI runs `biome ci`, `typecheck`, `check:boundaries`, `test`, and `build` on every push and pull request ([workflow](./.github/workflows/ci.yml)).
 
 Feature work follows a spec-driven process: each capability has a requirement spec under [`openspec/specs/`](./openspec/specs), and proposals for changes live in [`openspec/changes/`](./openspec/changes).
 
